@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>com.talialabs.tuck.FanHelper</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>TuckFanHelper</string>
+    <key>CFBundleVersion</key><string>3</string>
+    <!-- Only Tuck, signed by its team, may install this helper (SMJobBless checks both ways). -->
+    <key>SMAuthorizedClients</key>
+    <array>
+        <string>anchor apple generic and identifier "com.talialabs.tuck" and certificate leaf[subject.OU] = "6TLGKG77M4"</string>
+    </array>
+</dict>
+</plist>
