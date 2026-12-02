@@ -117,6 +117,16 @@ enum MenuBarScanner {
 
     static func isLiveActivity(_ identifier: String) -> Bool { identifier.hasPrefix("live-activity") }
 
+    /// Is this child of MenuBarAgent's window a slot (one per enabled status item)? On macOS 27.0
+    /// slots have no role; since 27.2 they're plain AXGroups. Not a slot: the « button, and a
+    /// hosting view (an AXGroup with subrole AXHostingView, which lives inside a system item's slot).
+    static func isSlot(_ e: AXUIElement) -> Bool {
+        let role = AX.role(e)
+        if role == (kAXButtonRole as String) { return false }
+        if role == "AXGroup" { return AX.string(e, kAXSubroleAttribute) != "AXHostingView" }
+        return true
+    }
+
     /// Is this slot hidden by the system? Hidden slots are stacked under the overflow chevron
     /// (or, while the overflow is expanded, drawn left of the notch).
     static func isStacked(_ r: CGRect, notch: CGRect?, chevron: CGRect?) -> Bool {
@@ -140,7 +150,7 @@ enum MenuBarScanner {
                     if label.contains("Menu Bar Items") || (f.height > 30 && f.width < 26) { chevron = f }
                     continue
                 }
-                if role == "AXGroup" { continue }
+                guard isSlot(c) else { continue }
                 let f = AX.frame(c)
                 guard f.width > 0 else { continue }
                 // A Live Activity (e.g. a delivery's progress, from iPhone): a pill MenuBarAgent
@@ -171,16 +181,43 @@ enum MenuBarScanner {
         return Layout(slots: slots, chevron: chevron, unhideable: unhideable, owners: owners, liveActivities: liveActivities)
     }
 
-    /// Reads every app's AXExtrasMenuBar. Safe to call off the main thread.
+    /// Apps' icons as MenuBarAgent hosts them: the AXButton in each slot, owned by the app's pid.
+    final class HostedButtons: @unchecked Sendable {
+        let byPID: [pid_t: [AXUIElement]]
+        init(_ byPID: [pid_t: [AXUIElement]]) { self.byPID = byPID }
+    }
+
+    /// Since macOS 27.2, apps no longer answer AXExtrasMenuBar (they list the attribute but return
+    /// kAXErrorNoValue). Their icons are still in MenuBarAgent's slot tree, each slot holding an
+    /// AXButton that belongs to the owning app's pid, so read them from there instead. One read of
+    /// the whole bar per scan, grouped by pid in slot order.
+    static func hostedButtons(agentPID: pid_t?) -> HostedButtons {
+        guard let agentPID else { return HostedButtons([:]) }
+        var out: [pid_t: [AXUIElement]] = [:]
+        for w in (AX.copy(AX.app(agentPID), kAXWindowsAttribute).value as? [AXUIElement]) ?? [] {
+            for slot in AX.children(w) where isSlot(slot) {
+                guard let button = AX.children(slot).first, AX.role(button) == (kAXButtonRole as String) else { continue }
+                let pid = AX.pid(button)
+                guard pid > 0, pid != agentPID else { continue }
+                out[pid, default: []].append(button)
+            }
+        }
+        return HostedButtons(out)
+    }
+
+    /// Reads every app's menu bar icons. Safe to call off the main thread.
     /// - Parameter full: re-query processes previously found to have no extras (slow; do it in the background).
     static func scan(apps: [RunningAppInfo], context: Context, full: Bool = false) -> [MenuBarItem] {
         let directory = ExtrasDirectory.shared
-        let candidates = apps.filter { $0.pid != context.ownPID && directory.needsQuery($0.pid, full: full) }
+        let hosted = hostedButtons(agentPID: context.agentPID)
+        // An app whose icon MenuBarAgent is hosting right now is always worth asking, even if an
+        // earlier scan found nothing (e.g. it added its icon after launch).
+        let candidates = apps.filter { $0.pid != context.ownPID && (directory.needsQuery($0.pid, full: full) || hosted.byPID[$0.pid] != nil) }
         // Query in parallel: most of the cost is IPC latency, not CPU.
         let lock = NSLock()
         var perApp: [[MenuBarItem]] = []
         DispatchQueue.concurrentPerform(iterations: candidates.count) { i in
-            switch scanApp(candidates[i], context: context) {
+            switch scanApp(candidates[i], context: context, hosted: hosted) {
             case .items(let items):
                 directory.record(candidates[i].pid, hasExtras: true)
                 lock.withLock { perApp.append(items) }
@@ -198,9 +235,8 @@ enum MenuBarScanner {
 
     private enum AppScan { case items([MenuBarItem]), none, busy }
 
-    private static func scanApp(_ app: RunningAppInfo, context: Context) -> AppScan {
+    private static func scanApp(_ app: RunningAppInfo, context: Context, hosted: HostedButtons) -> AppScan {
         if app.pid == context.agentPID { return agentItems(app, context: context) }
-        var result: [MenuBarItem] = []
         var axApp = AX.app(app.pid)
         var err = AX.copy(axApp, "AXExtrasMenuBar")
         if err.error == .cannotComplete {
@@ -208,14 +244,24 @@ enum MenuBarScanner {
             axApp = AX.app(app.pid, timeout: 1.0)
             err = AX.copy(axApp, "AXExtrasMenuBar")
         }
-        guard let v = err.value, CFGetTypeID(v) == AXUIElementGetTypeID() else {
-            // Only a definite "no such attribute" means the app has no menu bar icons; a timeout
-            // doesn't, so don't let it hide the app's icons until the next full scan.
-            return err.error == .cannotComplete ? .busy : .none
+        if let v = err.value, CFGetTypeID(v) == AXUIElementGetTypeID() {
+            return .items(items(app, elements: AX.children(unsafeBitCast(v, to: AXUIElement.self)), context: context))
         }
-        let bar = unsafeBitCast(v, to: AXUIElement.self)
+        // macOS 27.2+: the app no longer answers for its own icons; MenuBarAgent does.
+        if let buttons = hosted.byPID[app.pid], !buttons.isEmpty {
+            return .items(items(app, elements: buttons, context: context))
+        }
+        // Only a definite "no such attribute" means the app has no menu bar icons; a timeout
+        // doesn't, so don't let it hide the app's icons until the next full scan.
+        return err.error == .cannotComplete ? .busy : .none
+    }
+
+    /// Builds an app's items from its icon elements, in the app's own order (the ordinal in each
+    /// item's id comes from that order).
+    private static func items(_ app: RunningAppInfo, elements: [AXUIElement], context: Context) -> [MenuBarItem] {
+        var result: [MenuBarItem] = []
         var ordinal = 0
-        for child in AX.children(bar) {
+        for child in elements {
             let target = pressableElement(in: child)
             let frame = AX.frame(target)
             guard frame.width > 1, frame.height > 1 else { continue }
@@ -239,7 +285,7 @@ enum MenuBarScanner {
             }
             result.append(item)
         }
-        return .items(result)
+        return result
     }
 
     /// MenuBarAgent's own icons (Wi-Fi, Focus, Clock…), read from its slots rather than its
@@ -250,7 +296,7 @@ enum MenuBarScanner {
         guard let windows = AX.copy(axApp, kAXWindowsAttribute).value as? [AXUIElement] else { return .busy }
         var result: [MenuBarItem] = []
         for w in windows {
-            for slot in AX.children(w) where AX.role(slot) != (kAXButtonRole as String) {
+            for slot in AX.children(w) where isSlot(slot) {
                 guard let group = AX.children(slot).first, AX.role(group) == "AXGroup",
                       let target = AX.children(group).first(where: { AX.role($0) == (kAXMenuBarItemRole as String) }) else { continue }
                 let slotFrame = AX.frame(slot)
@@ -494,9 +540,7 @@ enum MenuBarScanner {
         let windows = (AX.raw(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
         var slots: [CGRect] = []
         for w in windows {
-            for c in AX.children(w) {
-                let role = AX.role(c)
-                if role == "AXGroup" || role == "AXButton" { continue }
+            for c in AX.children(w) where isSlot(c) {
                 let f = AX.frame(c)
                 if f.width > 0 { slots.append(f) }
             }
