@@ -563,7 +563,8 @@ final class AppController: NSObject, NSMenuDelegate {
     }
 
     private func fitDivider() async {
-        guard model.axGranted, !fitSuspended, MenuBarScanner.menuBarAgentPID != nil else { await refresh(); return }
+        // Without MenuBarAgent (macOS 26 and earlier) the divider fits by measurement (StatusIcon.legacyFit).
+        guard model.axGranted, !fitSuspended else { await refresh(); return }
         watchBar()
         let result = await icon.fit(notch: notchAX)
         dlog("fit result \(result) length=\(icon.item.length)")
@@ -974,6 +975,7 @@ final class AppController: NSObject, NSMenuDelegate {
         // Icons Tuck draws itself (system readings) need no capture: if that's all that's tucked,
         // don't open macOS's overflow at all (no click on «).
         let goLive = liveEnabled && model.screenGranted && !model.isArranging && model.items.contains { $0.stat == nil }
+            && MenuBarScanner.menuBarAgentPID != nil // needs macOS 27's overflow
 
         Task {
             let items = await refresh()
@@ -1097,7 +1099,12 @@ final class AppController: NSObject, NSMenuDelegate {
         notch.close()
         Task {
             try? await Task.sleep(nanoseconds: 90_000_000) // let the notch get out of the way
-            let fresh = await scan().first { $0.id == item.id } ?? item
+            var fresh = await scan().first { $0.id == item.id } ?? item
+            var revealed = keepRevealed
+            if MenuBarScanner.menuBarAgentPID == nil, !fresh.isVisible {
+                if let shown = await revealForPress(item) { fresh = shown }
+                revealed = true // either way, watchForDismissal re-fits the divider afterwards
+            }
             let pid = fresh.pid
             await Task.detached {
                 if rightClick, AX.actions(fresh.element).contains(kAXShowMenuAction as String) {
@@ -1107,8 +1114,26 @@ final class AppController: NSObject, NSMenuDelegate {
                     _ = MenuBarScanner.press(fresh)
                 }
             }.value
-            if keepRevealed { watchForDismissal(pid: pid) }
+            if revealed { watchForDismissal(pid: pid) }
         }
+    }
+
+    /// macOS 26 and earlier: a hidden icon isn't drawn anywhere, so pressing it opens its menu
+    /// off screen or not at all. Narrow the divider until macOS draws the icon again, and hand back
+    /// the item where it is now. The divider is re-fitted once its menu is dismissed
+    /// (`watchForDismissal`).
+    private func revealForPress(_ item: MenuBarItem) async -> MenuBarItem? {
+        activationInFlight = true // no fit meanwhile
+        icon.reveal()
+        for _ in 0..<12 {
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            if let shown = await scan().first(where: { $0.id == item.id }), shown.isVisible {
+                dlog("activate: \(item.displayName) shown at \(shown.frame) with the divider narrowed")
+                return shown
+            }
+        }
+        dlog("activate: \(item.displayName) not drawn even with the divider narrowed")
+        return nil
     }
 
     private func showDetail(_ kind: StatKind?) {
@@ -1546,6 +1571,11 @@ final class AppController: NSObject, NSMenuDelegate {
     private func untuck(_ item: MenuBarItem) async {
         // The hidden icons that show while the divider is narrowed stay covered (coverDeadZone).
         let previewed = await coverDeadZone()
+        if MenuBarScanner.menuBarAgentPID == nil {
+            await untuckWithoutAgent(item)
+            endMovePreview()
+            return
+        }
         if await untuckInBar(item, previewed: previewed) { return }
         endMovePreview() // the long way expands macOS's overflow, which uses the still-image window itself
         await untuckViaOverflow(item)
@@ -1591,6 +1621,39 @@ final class AppController: NSObject, NSMenuDelegate {
         if landed { endMovePreview() } // the result is in place
         dlog("arrange: refit \(result) length=\(icon.item.length), \(item.displayName) \(landed ? "in the bar" : "NOT moved")")
         return landed
+    }
+
+    /// macOS 26 and earlier: no MenuBarAgent layout and no overflow. Narrow the divider, find the
+    /// icon drawn on its left by scanning, ⌘-drag it just right of the divider (before the icon
+    /// it used to sit in front of, if that's in the bar), re-fit.
+    private func untuckWithoutAgent(_ item: MenuBarItem) async {
+        icon.reveal()
+        var all: [MenuBarItem] = []
+        var found: MenuBarItem?
+        for _ in 0..<12 {
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            all = await scan()
+            if let f = all.first(where: { $0.id == item.id }), f.isVisible, let own = icon.frameAX, f.frame.maxX <= own.minX + 1 {
+                found = f
+                break
+            }
+        }
+        guard let found, let own = icon.frameAX else {
+            dlog("arrange: can't untuck \(item.displayName) (not drawn with the divider narrowed)")
+            _ = await icon.fit(notch: notchAX)
+            return
+        }
+        let inBar = all.filter { $0.isVisible && $0.frame.minX >= own.maxX - 1 }.sorted { $0.frame.minX < $1.frame.minX }
+        let home = (homes[item.id] ?? []).lazy.compactMap { id in inBar.first { $0.id == id } }.first
+        if let target = home ?? inBar.first {
+            dlog("arrange: untuck \(item.displayName) from \(found.frame) to \(target.frame.minX + 4) (no MenuBarAgent)")
+            await move(from: CGPoint(x: found.frame.midX, y: 15), to: CGPoint(x: target.frame.minX + 4, y: 15))
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        } else {
+            dlog("arrange: can't untuck \(item.displayName) (nothing in the bar right of the divider)")
+        }
+        let result = await icon.fit(notch: notchAX)
+        dlog("arrange: refit \(result) length=\(icon.item.length)")
     }
 
     /// The long way, when the icon doesn't come back even with the divider narrowed (too many
@@ -1657,9 +1720,13 @@ final class AppController: NSObject, NSMenuDelegate {
         let arrange = item(model.isArranging ? "Done Choosing" : "Choose Icons…", #selector(menuArrange))
         menu.addItem(arrange)
         menu.addItem(.separator())
-        let liveItem = item("Live Icons (briefly moves the pointer on open)", #selector(menuToggleLive))
-        liveItem.state = liveEnabled && LiveMenuBarStream.hasPermission ? .on : .off
-        menu.addItem(liveItem)
+        // Live Icons and the « cover work with macOS 27's overflow; earlier systems have neither.
+        let hasOverflow = MenuBarScanner.menuBarAgentPID != nil
+        if hasOverflow {
+            let liveItem = item("Live Icons (briefly moves the pointer on open)", #selector(menuToggleLive))
+            liveItem.state = liveEnabled && LiveMenuBarStream.hasPermission ? .on : .off
+            menu.addItem(liveItem)
+        }
         let colors = NSMenuItem(title: "Icon Colours", action: nil, keyEquivalent: "")
         let sub = NSMenu()
         for c in IconColor.allCases {
@@ -1676,14 +1743,18 @@ final class AppController: NSObject, NSMenuDelegate {
         sub.addItem(item("All White", #selector(menuNoColors)))
         colors.submenu = sub
         menu.addItem(colors)
-        let hideChevron = item("Hide macOS’s « Button", #selector(menuToggleChevron))
-        hideChevron.state = cover.isEnabled ? .on : .off
-        menu.addItem(hideChevron)
+        if hasOverflow {
+            let hideChevron = item("Hide macOS’s « Button", #selector(menuToggleChevron))
+            hideChevron.state = cover.isEnabled ? .on : .off
+            menu.addItem(hideChevron)
+        }
         let login = item("Launch at Login", #selector(menuToggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
         if !AX.isTrusted { menu.addItem(item("Grant Accessibility Access…", #selector(menuGrantAX))) }
-        if !LiveMenuBarStream.hasPermission { menu.addItem(item("Allow Screen Recording (hides «, shows real icons)…", #selector(menuGrantScreen))) }
+        if !LiveMenuBarStream.hasPermission {
+            menu.addItem(item(hasOverflow ? "Allow Screen Recording (hides «, shows real icons)…" : "Allow Screen Recording (shows real icons)…", #selector(menuGrantScreen)))
+        }
         menu.addItem(item("Keep Working During Downtime…", #selector(menuDowntime)))
         model.fanControl.refreshState()
         if model.fanControl.isInstalled { menu.addItem(item("Remove Fan Control (fans back to automatic)", #selector(menuFansOff))) }

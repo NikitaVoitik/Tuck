@@ -57,11 +57,13 @@ final class StatusIcon: NSObject {
             b.toolTip = "Tuck — icons left of this one live in the notch"
         }
         render()
+        MenuBarScanner.ownFrameHint = frameAX
         if let w = item.button?.window {
             for n in [NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
                 NotificationCenter.default.addObserver(forName: n, object: w, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated {
                         guard let self else { return }
+                        MenuBarScanner.ownFrameHint = self.frameAX
                         self.onFrameChange?()
                         guard !self.isFitting, Date().timeIntervalSince(self.lastOwnChange) > 0.4 else {
                             // Probably our own resize, but something else may have moved us at the
@@ -283,6 +285,7 @@ final class StatusIcon: NSObject {
     }
 
     private func fitOnce(notch: CGRect) async -> FitResult {
+        if MenuBarScanner.menuBarAgentPID == nil { return await legacyFit(notch: notch) }
         fitGeneration += 1
         let gen = fitGeneration
         isFitting = true
@@ -357,5 +360,91 @@ final class StatusIcon: NSObject {
             try? await Task.sleep(nanoseconds: 150_000_000)
         }
         return .failed
+    }
+
+
+    // MARK: Fitting without MenuBarAgent (macOS 26 and earlier)
+
+    /// Correction for `legacyFit`, learned per bar start: negative when macOS dropped us at the
+    /// computed width, positive when icons still showed on our left.
+    private var legacyCorrection: CGFloat = 0
+    private var legacyCorrectionStart: CGFloat?
+
+    /// Before macOS 27 there's no MenuBarAgent layout to read and no «: status items that don't fit
+    /// between the notch (or the front app's menus) and the right edge just aren't drawn. So the
+    /// divider takes the room right up to the bar start, and nothing fits on its left. The bar is
+    /// right-anchored, so our right edge stays put while we resize and fixes the width. Checked by
+    /// measurement, not by a model of the layout: if macOS drops us, step down; if an icon still
+    /// shows on our left, step up.
+    private func legacyFit(notch: CGRect) async -> FitResult {
+        fitGeneration += 1
+        let gen = fitGeneration
+        isFitting = true
+        defer { isFitting = false; lastOwnChange = Date() }
+        for _ in 0..<8 {
+            guard gen == fitGeneration else { return .cancelled }
+            guard NSEvent.pressedMouseButtons == 0 else { return .cancelled }
+            let start = await Task.detached { Self.barStart(notch: notch) }.value
+            guard gen == fitGeneration else { return .cancelled }
+            if let learned = legacyCorrectionStart, abs(learned - start) > 0.5 { legacyCorrection = 0 }
+            legacyCorrectionStart = start
+            guard let own = frameAX else { return .failed }
+            let length = item.length
+            if !isDrawn(notch: notch) {
+                // Dropped at this width: step down (and remember), or give up at natural width.
+                if length <= Self.natural + 0.5 { dlog("fit (no MenuBarAgent): not drawn at natural width"); return .failed }
+                if legacyCorrection > -64 { legacyCorrection -= 8 }
+                dlog("fit (no MenuBarAgent): dropped at \(Int(length)) → correction \(Int(legacyCorrection))")
+                setLength(max(Self.natural, length - 8))
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                continue
+            }
+            let extra = max(0, own.width - length) // any padding macOS puts around the button
+            let target = max(Self.natural, (own.maxX - start - extra + legacyCorrection).rounded(.down))
+            if abs(target - length) < 1 {
+                let showing = await Task.detached { Self.iconShowing(from: notch.maxX, to: own.minX, y: own.midY) }.value
+                if showing, legacyCorrection < 64 {
+                    legacyCorrection += 8
+                    dlog("fit (no MenuBarAgent): an icon shows on our left at \(Int(length)) → correction \(Int(legacyCorrection))")
+                    setLength(length + 8)
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    continue
+                }
+                fittedStart = start
+                dlog("fit (no MenuBarAgent): \(Int(length)) (\(Int(own.minX))+\(Int(own.width)), start \(Int(start)), correction \(Int(legacyCorrection)))")
+                return .fitted
+            }
+            dlog("fit (no MenuBarAgent): \(Int(length)) → \(Int(target))")
+            setLength(target)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        return .failed
+    }
+
+    /// Whether macOS draws our icon right now (pre-27: one that doesn't fit is taken off screen or
+    /// left over the notch).
+    private func isDrawn(notch: CGRect) -> Bool {
+        guard let w = item.button?.window, w.isVisible, w.occlusionState.contains(.visible), let f = frameAX else { return false }
+        let onScreen = NSScreen.screens.contains { NSScreen.toAX($0.frame).insetBy(dx: -1, dy: -1).contains(f) }
+        return onScreen && f.minX >= notch.maxX - 1
+    }
+
+    /// Is another app's status icon drawn between `minX` and `maxX` (AX)? Hit-tests every 6 pt;
+    /// status icons are AXMenuExtra elements (the front app's own menus aren't).
+    nonisolated static func iconShowing(from minX: CGFloat, to maxX: CGFloat, y: CGFloat) -> Bool {
+        let me = ProcessInfo.processInfo.processIdentifier
+        var x = minX + 3
+        while x < maxX - 3 {
+            if let hit = AX.hitTest(CGPoint(x: x, y: y)), AX.pid(hit) != me {
+                var e: AXUIElement? = hit
+                for _ in 0..<3 {
+                    guard let c = e else { break }
+                    if AX.string(c, kAXSubroleAttribute) == "AXMenuExtra" { return true }
+                    e = AX.element(c, kAXParentAttribute)
+                }
+            }
+            x += 6
+        }
+        return false
     }
 }

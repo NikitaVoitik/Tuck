@@ -141,7 +141,7 @@ enum MenuBarScanner {
         let app = AX.app(pid)
         var slots: [CGRect] = [], owners: [String] = [], unhideable: [CGRect] = [], liveActivities: [CGRect] = []
         var chevron: CGRect?
-        for w in (AX.raw(app, kAXWindowsAttribute) as? [AXUIElement]) ?? [] {
+        for w in barWindows(AX.raw(app, kAXWindowsAttribute) as? [AXUIElement] ?? []) {
             for c in AX.children(w) {
                 let role = AX.role(c)
                 if role == (kAXButtonRole as String) {
@@ -194,7 +194,7 @@ enum MenuBarScanner {
     static func hostedButtons(agentPID: pid_t?) -> HostedButtons {
         guard let agentPID else { return HostedButtons([:]) }
         var out: [pid_t: [AXUIElement]] = [:]
-        for w in (AX.copy(AX.app(agentPID), kAXWindowsAttribute).value as? [AXUIElement]) ?? [] {
+        for w in barWindows(AX.copy(AX.app(agentPID), kAXWindowsAttribute).value as? [AXUIElement] ?? []) {
             for slot in AX.children(w) where isSlot(slot) {
                 guard let button = AX.children(slot).first, AX.role(button) == (kAXButtonRole as String) else { continue }
                 let pid = AX.pid(button)
@@ -295,7 +295,7 @@ enum MenuBarScanner {
         let axApp = AX.app(app.pid)
         guard let windows = AX.copy(axApp, kAXWindowsAttribute).value as? [AXUIElement] else { return .busy }
         var result: [MenuBarItem] = []
-        for w in windows {
+        for w in barWindows(windows) {
             for slot in AX.children(w) where isSlot(slot) {
                 guard let group = AX.children(slot).first, AX.role(group) == "AXGroup",
                       let target = AX.children(group).first(where: { AX.role($0) == (kAXMenuBarItemRole as String) }) else { continue }
@@ -494,12 +494,57 @@ enum MenuBarScanner {
         return proc_name(pid, &buf, UInt32(buf.count)) > 0 && String(cString: buf) == "MenuBarAgent"
     }
 
+    /// Tuck's own status item frame (AX) as AppKit reports it, kept current by StatusIcon. AppKit
+    /// always knows where our icon really is, so it tells the bar on screen from a stale one
+    /// (see `barWindows`).
+    static var ownFrameHint: CGRect? {
+        get { hintLock.withLock { storedOwnFrame } }
+        set { hintLock.withLock { storedOwnFrame = newValue } }
+    }
+    private nonisolated(unsafe) static var storedOwnFrame: CGRect?
+    private static let hintLock = NSLock()
+
+    /// MenuBarAgent's windows that make up the bar on screen. macOS 27.2 can keep a second, stale
+    /// bar window for the same screen, with its own slots and its own « at other positions (seen
+    /// 2026-12-03 on 27.2.1: two 1800×39 windows, their « 38 pt apart; Tuck's cover went over the
+    /// stale one and left the real « showing, and the fit saw the stale slots as icons showing on
+    /// its left). Accessibility and the window list describe both the same way, so of the windows
+    /// sharing a frame, keep the one whose slot for Tuck is nearest where AppKit has our icon;
+    /// failing that, the first. Windows with other frames (other screens) are kept as they are.
+    static func barWindows(_ windows: [AXUIElement]) -> [AXUIElement] {
+        guard windows.count > 1 else { return windows }
+        var order: [String] = []
+        var groups: [String: [AXUIElement]] = [:]
+        for w in windows {
+            let key = "\(AX.frame(w).integral)"
+            if groups[key] == nil { order.append(key) }
+            groups[key, default: []].append(w)
+        }
+        guard groups.count < windows.count else { return windows }
+        let me = ProcessInfo.processInfo.processIdentifier
+        let own = ownFrameHint
+        return order.compactMap { key -> AXUIElement? in
+            guard let group = groups[key] else { return nil }
+            guard group.count > 1, let own else { return group.first }
+            var best: (window: AXUIElement, distance: CGFloat)?
+            for w in group {
+                for slot in AX.children(w) where isSlot(slot) {
+                    guard let child = AX.children(slot).first, AX.pid(child) == me else { continue }
+                    let f = AX.frame(slot)
+                    let d = abs(f.minX - own.minX) + abs(f.maxX - own.maxX)
+                    if best == nil || d < best!.distance { best = (w, d) }
+                }
+            }
+            return best?.window ?? group.first
+        }
+    }
+
     /// macOS 27's own overflow toggle ("Show Hidden Menu Bar Items" / "Hide Menu Bar Items").
     /// Identified by its label when English, otherwise by its distinctive tall, narrow shape.
     static func overflowButton() -> CGRect? {
         guard let pid = menuBarAgentPID else { return nil }
         let app = AX.app(pid)
-        for w in (AX.raw(app, kAXWindowsAttribute) as? [AXUIElement]) ?? [] {
+        for w in barWindows(AX.raw(app, kAXWindowsAttribute) as? [AXUIElement] ?? []) {
             for c in AX.children(w) where AX.role(c) == (kAXButtonRole as String) {
                 let f = AX.frame(c)
                 let label = AX.string(c, kAXDescriptionAttribute) ?? ""
@@ -530,14 +575,14 @@ enum MenuBarScanner {
             }
         }
         let app = AX.app(pid)
-        for w in (AX.raw(app, kAXWindowsAttribute) as? [AXUIElement]) ?? [] { walk(w, depth: 0) }
+        for w in barWindows(AX.raw(app, kAXWindowsAttribute) as? [AXUIElement] ?? []) { walk(w, depth: 0) }
         return frames
     }
 
     /// Frames of every slot MenuBarAgent is currently laying out (one per status item).
     static func menuBarAgentSlots(pid: pid_t) -> [CGRect] {
         let app = AX.app(pid)
-        let windows = (AX.raw(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        let windows = barWindows(AX.raw(app, kAXWindowsAttribute) as? [AXUIElement] ?? [])
         var slots: [CGRect] = []
         for w in windows {
             for c in AX.children(w) where isSlot(c) {
