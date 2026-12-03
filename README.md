@@ -72,3 +72,7 @@ Debug hooks (for testing): `com.talialabs.tuck.debug` distributed notifications 
 ## Credits
 
 The system readers (`SystemStats.swift`, `StatDetail.swift`) and the fan helper's SMC code and fan-control sequence (`TuckFanHelper`) are adapted from [Stats](https://github.com/exelban/stats) by Serhiy Mytrovtsiy, MIT License. The license ships in the app as `Contents/Resources/ThirdPartyNotices.txt`.
+
+## License
+
+Tuck is released under the [MIT License](LICENSE). Code adapted from Stats keeps its own MIT notice (see Credits).
