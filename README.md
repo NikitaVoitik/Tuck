@@ -25,6 +25,7 @@ Permissions:
 - **Fresh values:** tiles show the last captured picture of each icon. Hidden icons aren't drawn anywhere, so up-to-date values in other apps' icons need Live Icons, which opens macOS's overflow under the panel (one click on «, with your pointer input held and replayed) and streams it.
 - Right-click the Tuck icon for Choose Icons, Live Icons, hiding the «, Launch at Login, Save Diagnostics, Quit.
 - **Screen Time Downtime** hides every app that isn't Always Allowed, Tuck included. While macOS won't show Tuck, it stops hiding icons (they're back in the menu bar) and tucks them again when Downtime ends. To keep Tuck working during Downtime, choose **Keep Working During Downtime…** in its menu and switch Tuck on under Always Allowed (Screen Time only lists apps it has seen in front, so the list may take a while to include Tuck).
+- **macOS 26 and earlier** (no MenuBarAgent, no «): the divider is fitted by measuring the bar instead of from MenuBarAgent's layout, a tucked icon is shown again for a moment (the divider narrows) when you click its tile or untuck it, and Live Icons and the « cover, which need macOS 27's overflow, are left out of the menu. Not yet tried on a 26.x Mac.
 - The camera/mic privacy indicator can't be moved: ⌘-dragging it crashes macOS 27's MenuBarAgent, so Tuck blocks that drag.
 
 ## How it works (macOS 27)
