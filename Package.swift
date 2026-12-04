@@ -37,6 +37,12 @@ let package = Package(
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("Security"),
             ]
-        )
+        ),
+        .testTarget(
+            name: "TuckTests",
+            dependencies: ["Tuck"],
+            path: "Tests/TuckTests",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
     ]
 )

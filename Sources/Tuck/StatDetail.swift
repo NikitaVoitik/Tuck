@@ -13,8 +13,8 @@ import IOKit
 // MARK: - Data
 
 enum StatDetailInfo: Sendable {
-    case cpu(CPUDetail, [ProcessUsage])
-    case ram(RAMDetail, [ProcessUsage])
+    case cpu(CPUDetail, ProcessReport)
+    case ram(RAMDetail, ProcessReport)
     case gpu(GPUDetail)
     case sensors(SensorDetail)
 }
@@ -27,6 +27,13 @@ struct ProcessUsage: Identifiable, Equatable, Sendable {
     /// Physical footprint in bytes (Activity Monitor's "Memory").
     let memory: Double
     var id: pid_t { pid }
+}
+
+/// The busiest processes, and what they're doing together (see ProcessActivity).
+struct ProcessReport: Sendable {
+    enum Sort { case cpu, memory }
+    var top: [ProcessUsage]
+    var activities: [Activity]
 }
 
 struct CPUDetail: Sendable {
@@ -119,18 +126,27 @@ struct SensorDetail: Sendable {
 @MainActor
 final class StatDetailFeed: ObservableObject {
     @Published private(set) var kind: StatKind?
-    @Published private(set) var history: [Double] = []
+    @Published private(set) var history: [StatPoint] = []
     @Published private(set) var info: StatDetailInfo?
+    /// CPU and Memory: what each activity used over the last 10 minutes, and how long that is
+    /// really (less right after launch).
+    @Published private(set) var recent: [ActivitySummary] = []
+    @Published private(set) var recentSpan: TimeInterval = 0
 
-    func reset(kind: StatKind?, history: [Double]) {
+    func reset(kind: StatKind?, history: [StatPoint]) {
         self.kind = kind
         self.history = history
         info = nil
+        recent = []
     }
 
-    func update(history: [Double], info: StatDetailInfo) {
+    func update(history: [StatPoint], info: StatDetailInfo, recent: [ActivitySummary]? = nil, span: TimeInterval = 0) {
         self.history = history
         self.info = info
+        if let recent {
+            self.recent = recent
+            recentSpan = span
+        }
     }
 }
 
@@ -400,83 +416,5 @@ final class SensorReader {
             fullyCharged: d["FullyCharged"] as? Bool ?? false,
             adapterWatts: (d["AdapterDetails"] as? [String: Any])?["Watts"] as? Int,
             minutesRemaining: minutes.flatMap { $0 > 0 && $0 < 65535 ? $0 : nil })
-    }
-}
-
-// MARK: - Processes (Activity Monitor's % CPU and Memory)
-
-final class ProcessReader {
-    enum Sort { case cpu, memory }
-
-    private var previous: [pid_t: UInt64] = [:]
-    private var previousTime: UInt64 = 0
-    private var names: [pid_t: String] = [:]
-    /// How many processes are running (all users), as of the last read.
-    private(set) var lastCount = 0
-
-    /// Walking every process costs ~25 ms: at most every 3 s (Activity Monitor: every 5 s).
-    private var cache: (sort: Sort, rows: [ProcessUsage], at: UInt64)?
-    private static let interval: UInt64 = {
-        var tb = mach_timebase_info()
-        mach_timebase_info(&tb)
-        return 2_900_000_000 * UInt64(tb.denom) / UInt64(tb.numer)
-    }()
-
-    func read(top n: Int, by sort: Sort) -> [ProcessUsage] {
-        if let c = cache, c.sort == sort, mach_absolute_time() - c.at < Self.interval { return c.rows }
-        let rows = readNow(top: n, by: sort)
-        cache = (sort, rows, mach_absolute_time())
-        return rows
-    }
-
-    private func readNow(top n: Int, by sort: Sort) -> [ProcessUsage] {
-        let estimate = proc_listallpids(nil, 0)
-        guard estimate > 0 else { return [] }
-        var pids = [pid_t](repeating: 0, count: Int(estimate) + 64)
-        let got = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
-        lastCount = max(0, got)
-        // rusage CPU times are in mach time units on Apple silicon, like mach_absolute_time.
-        let now = mach_absolute_time()
-        let wall = previousTime > 0 ? Double(now - previousTime) : 0
-        var times: [pid_t: UInt64] = [:]
-        var rows: [(pid: pid_t, cpu: Double, memory: Double)] = []
-        for pid in pids.prefix(max(0, got)) where pid > 0 {
-            var info = rusage_info_v4()
-            let ok = withUnsafeMutablePointer(to: &info) {
-                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
-            }
-            guard ok == 0 else { continue } // other users' processes (root) aren't readable
-            let t = info.ri_user_time + info.ri_system_time
-            times[pid] = t
-            var cpu = 0.0
-            if wall > 0, let p = previous[pid], t >= p { cpu = Double(t - p) / wall }
-            rows.append((pid, cpu, Double(info.ri_phys_footprint)))
-        }
-        previous = times
-        previousTime = now
-        names = names.filter { times[$0.key] != nil }
-        let top = rows.sorted { sort == .cpu ? $0.cpu > $1.cpu : $0.memory > $1.memory }.prefix(n)
-        return top.map { ProcessUsage(pid: $0.pid, name: name(of: $0.pid), cpu: $0.cpu, memory: $0.memory) }
-    }
-
-    private func name(of pid: pid_t) -> String {
-        if let n = names[pid] { return n }
-        var n = NSRunningApplication(processIdentifier: pid)?.localizedName
-        if n == nil {
-            // The executable's file name: proc_name cuts names at 32 characters.
-            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-            if proc_pidpath(pid, &path, UInt32(path.count)) > 0 {
-                let last = URL(fileURLWithPath: String(cString: path)).lastPathComponent
-                // A program whose file was replaced while running (e.g. an update) reports "deleted".
-                if last != "deleted", !last.hasSuffix("(deleted)") { n = last }
-            }
-            if n == nil {
-                var buf = [CChar](repeating: 0, count: 256)
-                if proc_name(pid, &buf, UInt32(buf.count)) > 0 { n = String(cString: buf) }
-            }
-        }
-        let result = n ?? "pid \(pid)"
-        names[pid] = result
-        return result
     }
 }
