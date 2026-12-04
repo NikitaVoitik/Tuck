@@ -86,70 +86,151 @@ enum StatKind: String, CaseIterable, Sendable {
     }
 }
 
-/// Samples the readings once a second, and only while something is showing them (the notch is
-/// open): nothing runs otherwise. While a detail view is showing, that reading's details (per
-/// core, per process, …) are sampled too.
+/// A reading at a moment (seconds since the reference date).
+struct StatPoint: Sendable, Equatable {
+    let t: TimeInterval
+    let v: Double
+}
+
+/// Samples the readings once a second while the notch is open. While it's closed, if "Record in
+/// Background" is on (the default), every 2.5 s, and what the processes are doing every 15 s
+/// (in between, only which processes started: a build that ends within 15 s is still named), so
+/// the graphs and "Last 10 min" cover what happened while nobody was looking (~0.2% of one
+/// core; with it off, nothing runs while closed). While a detail view is showing, that reading's
+/// details (per core, per process, …) are sampled too.
 @MainActor
 final class SystemStats: ObservableObject {
-    /// The tile values. Published only when what a tile shows changes (each change redraws).
+    /// The tile values. Published only while open, and only when what a tile shows changes.
     @Published private(set) var values: [StatKind: Double] = [:]
     /// Observed by the detail view only, so its once-a-second updates redraw nothing else.
     let detail = StatDetailFeed()
+    /// What processes were doing over the last 10 minutes.
+    let activityLog = ActivityLog()
     /// The reading whose details are wanted (the open detail view), if any.
     var detailKind: StatKind? {
         didSet {
             guard detailKind != oldValue else { return }
             detail.reset(kind: detailKind, history: detailKind.map { history[$0] ?? [] } ?? [])
-            if timer != nil, detailKind != nil { sample(after: 0) }
+            if isOpen, detailKind != nil { sample(after: 0) }
         }
     }
 
-    /// The last minute of each reading (one sample a second, while the notch is open).
-    private var history: [StatKind: [Double]] = [:]
-    static let historyLength = 60
+    /// Keep sampling (slowly) while the notch is closed.
+    var recordsInBackground: Bool {
+        get { UserDefaults.standard.object(forKey: "tuck.stats.background") as? Bool ?? true }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "tuck.stats.background")
+            if !newValue, !isOpen { forget() }
+            schedule()
+        }
+    }
+
+    /// The last 10 minutes of each reading.
+    private var history: [StatKind: [StatPoint]] = [:]
+    static let historyWindow = ActivityLog.window
+    /// Seconds between samples while open / closed.
+    static let openInterval: TimeInterval = 1
+    static let backgroundInterval: TimeInterval = 2.5
+    /// Seconds between process walks while a process list shows / otherwise.
+    private static let processInterval: (shown: TimeInterval, background: TimeInterval) = (2.9, 14.5)
 
     private var timer: Timer?
+    private var isOpen = false
     private let queue = DispatchQueue(label: "tuck.stats", qos: .utility)
     private let readers = Readers()
 
+    init() { schedule() }
+
     func start() {
-        guard timer == nil else { return }
-        // CPU load is a difference between two samples: take one now, the first value 0.25 s later.
-        queue.async { [readers] in _ = readers.cpu.read() }
-        sample(after: 0.25)
-        let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.sample(after: 0) }
-        }
-        t.tolerance = 0.1
-        timer = t
+        guard !isOpen else { return }
+        isOpen = true
+        // CPU load is a difference between two samples: without a recent one (background
+        // recording off), take one now and the first value 0.25 s later.
+        let recent = history[.cpu]?.last.map { Date.timeIntervalSinceReferenceDate - $0.t < Self.backgroundInterval * 2 } ?? false
+        if !recent { queue.async { [readers] in _ = readers.cpu.read() } }
+        sample(after: recent ? 0 : 0.25)
+        schedule()
     }
 
     func stop() {
+        guard isOpen else { return }
+        isOpen = false
+        if !recordsInBackground { forget() }
+        schedule()
+    }
+
+    /// Without background recording the graphs would join samples minutes apart: start afresh.
+    private func forget() {
+        history = [:]
+        activityLog.clear()
+    }
+
+    private func schedule() {
         timer?.invalidate()
         timer = nil
+        guard isOpen || recordsInBackground else { return }
+        let interval = isOpen ? Self.openInterval : Self.backgroundInterval
+        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] t in
+            MainActor.assumeIsolated {
+                guard let self else { return t.invalidate() }
+                self.sample(after: 0)
+            }
+        }
+        t.tolerance = isOpen ? 0.1 : 1
+        timer = t
+    }
+
+    /// Debug (`render`): fills the detail feed for `kind` once, whether or not the notch is open.
+    func refreshDetail(for kind: StatKind, then done: @escaping @MainActor () -> Void) {
+        if detailKind != kind { detailKind = kind }
+        queue.async { [weak self, readers] in
+            let walk = readers.walkProcesses(every: 0)
+            let info = readers.detail(for: kind)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let now = Date.timeIntervalSinceReferenceDate
+                    if let walk { self.activityLog.add(walk.activities, interval: walk.interval, at: now) }
+                    self.detail.update(history: self.history[kind] ?? [], info: info,
+                                       recent: self.activityLog.summary(now: now), span: self.activityLog.span(now: now))
+                    done()
+                }
+            }
+        }
     }
 
     private func sample(after delay: TimeInterval) {
         let kind = detailKind
+        let open = isOpen
+        let processesShown = open && (kind == .cpu || kind == .ram)
         queue.asyncAfter(deadline: .now() + delay) { [weak self, readers] in
             let new: [StatKind: Double] = [
                 .cpu: readers.cpu.read(),
                 .ram: readers.ram.read(),
                 .gpu: readers.gpu.read(),
-                .temperature: readers.temperature.read(),
+                // Each read asks the SMC for ~12 keys: while closed, every 10 s is plenty.
+                .temperature: readers.temperature.read(every: open ? 1.9 : 9.5),
             ].compactMapValues { $0 }
-            let info = kind.map { readers.detail(for: $0) }
+            let walk = readers.walkProcesses(every: processesShown ? Self.processInterval.shown : Self.processInterval.background)
+            if walk == nil { readers.processes.discover() } // name what ends before the next walk
+            let info = open ? kind.map { readers.detail(for: $0) } : nil
+            let now = Date.timeIntervalSinceReferenceDate
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.timer != nil else { return }
+                    guard let self else { return }
                     for (k, v) in new {
                         var h = self.history[k] ?? []
-                        h.append(v)
-                        if h.count > Self.historyLength { h.removeFirst(h.count - Self.historyLength) }
+                        h.append(StatPoint(t: now, v: v))
+                        if let first = h.firstIndex(where: { now - $0.t <= Self.historyWindow }), first > 0 { h.removeFirst(first) }
                         self.history[k] = h
                     }
+                    if let walk { self.activityLog.add(walk.activities, interval: walk.interval, at: now) }
+                    guard self.isOpen else { return }
                     if let kind, kind == self.detailKind, let info {
-                        self.detail.update(history: self.history[kind] ?? [], info: info)
+                        let processes = kind == .cpu || kind == .ram
+                        self.detail.update(history: self.history[kind] ?? [], info: info,
+                                           recent: processes ? self.activityLog.summary(now: now) : nil,
+                                           span: processes ? self.activityLog.span(now: now) : 0)
                     }
                     // Only when what's shown changes (52.3° → 52.4° reads the same): each change redraws.
                     func shown(_ v: [StatKind: Double]) -> [StatKind: String] { Dictionary(uniqueKeysWithValues: StatKind.allCases.map { ($0, $0.format(v[$0])) }) }
@@ -167,20 +248,42 @@ final class SystemStats: ObservableObject {
         let gpu = GPUReader()
         let temperature = TemperatureReader()
         lazy var cores = CoreLoadReader()
-        lazy var processes = ProcessReader()
+        let processes = ProcessSampler()
+        lazy var grouper = ActivityGrouper(sampler: processes)
         lazy var sensors = SensorReader()
         lazy var memory = RAMDetailReader()
+        private var lastWalk: UInt64 = 0
+        private var lastActivities: [Activity] = []
+
+        /// Walks the processes if the last walk is older than `seconds` (~10 ms).
+        func walkProcesses(every seconds: TimeInterval) -> (activities: [Activity], interval: TimeInterval)? {
+            let now = mach_absolute_time()
+            guard lastWalk == 0 || ProcessSampler.seconds(now - lastWalk) >= seconds else { return nil }
+            lastWalk = now
+            // Other users' processes (one `ps`, ~20 ms) every walk while a list shows, else every 30 s.
+            processes.privilegedEvery = seconds < 5 ? 0 : 30
+            processes.sample()
+            lastActivities = grouper.activities()
+            return processes.interval > 0 ? (lastActivities, processes.interval) : nil
+        }
+
+        func report(by sort: ProcessReport.Sort) -> ProcessReport {
+            let rows = processes.rows.values
+            let top = (sort == .cpu ? rows.sorted { $0.cpu > $1.cpu } : rows.sorted { $0.memory > $1.memory }).prefix(6)
+            return ProcessReport(
+                top: top.map { ProcessUsage(pid: $0.pid, name: grouper.displayName($0.pid, $0), cpu: $0.cpu, memory: $0.memory) },
+                activities: sort == .cpu ? lastActivities.sorted { $0.cpu > $1.cpu } : lastActivities.sorted { $0.memory > $1.memory })
+        }
 
         func detail(for kind: StatKind) -> StatDetailInfo {
             switch kind {
             case .cpu:
-                let top = processes.read(top: 6, by: .cpu)
                 return .cpu(CPUDetail(user: cpu.lastUser, system: cpu.lastSystem, cores: cores.read(),
                                       efficiencyCores: CoreLoadReader.efficiencyCoreCount, loadAverage: CPUDetail.loadAverage(),
-                                      uptime: ProcessInfo.processInfo.systemUptime, processCount: processes.lastCount),
-                            top)
+                                      uptime: ProcessInfo.processInfo.systemUptime, processCount: processes.processCount),
+                            report(by: .cpu))
             case .ram:
-                return .ram(memory.read(), processes.read(top: 6, by: .memory))
+                return .ram(memory.read(), report(by: .memory))
             case .gpu:
                 var d = gpu.lastSample ?? GPUDetail()
                 d.temperature = sensors.gpuTemperature()
@@ -283,22 +386,16 @@ final class TemperatureReader {
 
     private var lastRead: UInt64 = 0
 
-    /// Every 2 s (each key is a ~1 ms round trip to the SMC, and temperatures change slowly);
-    /// in between, the last reading.
-    func read() -> Double? {
+    /// Every `seconds` (each key is a ~1 ms round trip to the SMC, and temperatures change
+    /// slowly); in between, the last reading.
+    func read(every seconds: TimeInterval = 1.9) -> Double? {
         let now = mach_absolute_time()
-        if lastRead == 0 || now - lastRead >= Self.interval {
+        if lastRead == 0 || ProcessSampler.seconds(now - lastRead) >= seconds {
             lastValues = keys.compactMap { smc.value($0) }.filter { $0 > 0 && $0 < 130 }
             lastRead = now
         }
         return lastValues.max()
     }
-
-    private static let interval: UInt64 = {
-        var tb = mach_timebase_info()
-        mach_timebase_info(&tb)
-        return 1_900_000_000 * UInt64(tb.denom) / UInt64(tb.numer)
-    }()
 
     static func chipName() -> String {
         var size = 0

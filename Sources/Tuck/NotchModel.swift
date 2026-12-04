@@ -41,6 +41,8 @@ final class NotchModel: ObservableObject {
     @Published var glyphs: [String: NSImage] = [:]
     /// CPU / RAM / GPU / temperature, read natively (see SystemStats); sampled while open.
     let systemStats = SystemStats()
+    /// Titles and links of the T3 Code threads behind activities.
+    let threads = T3Threads()
     /// The reading whose detail view is showing instead of the grid, if any.
     @Published var statDetail: StatKind? {
         didSet {

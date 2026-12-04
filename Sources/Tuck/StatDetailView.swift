@@ -7,14 +7,19 @@ struct StatDetailView: View {
     @ObservedObject var feed: StatDetailFeed
     @ObservedObject var fans: FanControl
     let kind: StatKind
+    /// The graph's span: 1 or 10 minutes (click it to switch).
+    @AppStorage("tuck.stats.graphMinutes") private var graphMinutes = 10
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             topRow
             HStack(alignment: .top, spacing: 18) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Sparkline(values: feed.history, kind: kind)
-                        .frame(height: 50)
+                    NotchButton(id: "stat-graph", model: model, action: { graphMinutes = graphMinutes == 1 ? 10 : 1 }) { _ in
+                        Sparkline(points: feed.history, kind: kind, window: TimeInterval(graphMinutes) * 60)
+                    }
+                    .frame(height: 50)
+                    .help("Click for the last \(graphMinutes == 1 ? "10 minutes" : "minute")")
                     leftDetails
                 }
                 .frame(minWidth: 0, maxWidth: 300, alignment: .leading)
@@ -47,7 +52,7 @@ struct StatDetailView: View {
             Text(kind.title)
                 .font(.system(size: 13, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white)
-            Text(kind.format(feed.history.last))
+            Text(kind.format(feed.history.last?.v))
                 .font(.system(size: 13, weight: .semibold).monospacedDigit())
                 .foregroundStyle(kind.tint)
             Spacer(minLength: 8)
@@ -118,9 +123,9 @@ struct StatDetailView: View {
 
     @ViewBuilder private var rightDetails: some View {
         switch feed.info {
-        case .cpu(_, let procs):
-            ProcessList(model: model, title: "Top processes", processes: procs) { pct($0.cpu) }
-        case .ram(let d, let procs):
+        case .cpu(_, let report):
+            ActivityPanel(model: model, threads: model.threads, report: report, recent: feed.recent, span: feed.recentSpan, sort: .cpu)
+        case .ram(let d, let report):
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     PressurePill(level: d.pressure)
@@ -130,7 +135,7 @@ struct StatDetailView: View {
                 }
                 .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.6))
-                ProcessList(model: model, title: "Top processes", processes: Array(procs.prefix(5))) { bytes($0.memory) }
+                ActivityPanel(model: model, threads: model.threads, report: report, recent: feed.recent, span: feed.recentSpan, sort: .memory)
             }
         case .gpu(let d):
             VStack(alignment: .leading, spacing: 9) {
@@ -288,36 +293,41 @@ extension StatKind {
 
 // MARK: - Pieces
 
-/// The last minute of a reading. Percentages on a fixed 0–100 scale; temperatures scaled to
-/// their own range.
+/// A reading over the last `window` seconds, placed by time. Percentages on a fixed 0–100
+/// scale; temperatures scaled to their own range. Where nothing was recorded (background
+/// recording off, the Mac asleep) the line breaks.
 private struct Sparkline: View {
-    let values: [Double]
+    let points: [StatPoint]
     let kind: StatKind
+    let window: TimeInterval
 
     var body: some View {
         GeometryReader { geo in
-            let (lo, hi) = range
-            let n = SystemStats.historyLength
-            let step = geo.size.width / CGFloat(n - 1)
-            let points: [CGPoint] = values.suffix(n).enumerated().map { i, v in
-                let x = geo.size.width - CGFloat(min(values.count, n) - 1 - i) * step
-                let y = geo.size.height * (1 - CGFloat((min(max(v, lo), hi) - lo) / max(hi - lo, 0.0001)))
-                return CGPoint(x: x, y: y)
+            let shown = points.filter { (points.last?.t ?? 0) - $0.t <= window }
+            let (lo, hi) = range(shown)
+            let end = points.last?.t ?? 0
+            let segments = Self.segments(shown).map { seg in
+                seg.map { p in
+                    CGPoint(x: geo.size.width * CGFloat(1 - (end - p.t) / window),
+                            y: geo.size.height * (1 - CGFloat((min(max(p.v, lo), hi) - lo) / max(hi - lo, 0.0001))))
+                }
             }
             ZStack(alignment: .bottomLeading) {
                 RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.white.opacity(0.04))
-                if points.count > 1 {
-                    Path { p in
-                        p.move(to: CGPoint(x: points[0].x, y: geo.size.height))
-                        points.forEach { p.addLine(to: $0) }
-                        p.addLine(to: CGPoint(x: points[points.count - 1].x, y: geo.size.height))
-                        p.closeSubpath()
+                ForEach(Array(segments.enumerated()), id: \.offset) { _, pts in
+                    if pts.count > 1 {
+                        Path { p in
+                            p.move(to: CGPoint(x: pts[0].x, y: geo.size.height))
+                            pts.forEach { p.addLine(to: $0) }
+                            p.addLine(to: CGPoint(x: pts[pts.count - 1].x, y: geo.size.height))
+                            p.closeSubpath()
+                        }
+                        .fill(LinearGradient(colors: [kind.tint.opacity(0.35), kind.tint.opacity(0.02)], startPoint: .top, endPoint: .bottom))
+                        Path { p in p.addLines(pts) }
+                            .stroke(kind.tint, style: StrokeStyle(lineWidth: window > 120 ? 1.2 : 1.5, lineCap: .round, lineJoin: .round))
                     }
-                    .fill(LinearGradient(colors: [kind.tint.opacity(0.35), kind.tint.opacity(0.02)], startPoint: .top, endPoint: .bottom))
-                    Path { p in p.addLines(points) }
-                        .stroke(kind.tint, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
                 }
-                Text("60 s")
+                Text(window >= 120 ? "\(Int(window / 60)) min" : "\(Int(window)) s")
                     .font(.system(size: 8.5, weight: .medium))
                     .foregroundStyle(.white.opacity(0.3))
                     .padding(5)
@@ -327,8 +337,23 @@ private struct Sparkline: View {
         }
     }
 
-    private var range: (Double, Double) {
-        guard kind == .temperature, let lo = values.min(), let hi = values.max() else { return (0, 1) }
+    /// Runs of points without a gap longer than the background interval allows.
+    private static func segments(_ points: [StatPoint]) -> [[StatPoint]] {
+        var out: [[StatPoint]] = []
+        var cur: [StatPoint] = []
+        for p in points {
+            if let last = cur.last, p.t - last.t > SystemStats.backgroundInterval * 3 + 1 {
+                out.append(cur)
+                cur = []
+            }
+            cur.append(p)
+        }
+        if !cur.isEmpty { out.append(cur) }
+        return out
+    }
+
+    private func range(_ shown: [StatPoint]) -> (Double, Double) {
+        guard kind == .temperature, let lo = shown.map(\.v).min(), let hi = shown.map(\.v).max() else { return (0, 1) }
         return (max(0, lo - 5), hi + 5)
     }
 }
@@ -460,7 +485,7 @@ private struct Meter: View {
 /// The busiest processes. As in Stats: click a row to select it — it stays where it is while
 /// the others keep updating — and its icon turns into ×, which force-quits it (SIGKILL).
 /// Click the row again to let it go.
-private struct ProcessList: View {
+struct ProcessList: View {
     @ObservedObject var model: NotchModel
     let title: String
     let processes: [ProcessUsage]
@@ -481,9 +506,11 @@ private struct ProcessList: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title.uppercased())
-                .font(.system(size: 8.5, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.35))
+            if !title.isEmpty {
+                Text(title.uppercased())
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.35))
+            }
             if processes.isEmpty {
                 Text("Measuring…").font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.35))
             }
@@ -555,7 +582,7 @@ enum ProcessKiller {
     }
 }
 
-private struct ProcessIcon: View {
+struct ProcessIcon: View {
     let pid: pid_t
     @MainActor private static var cache: [pid_t: NSImage?] = [:]
 

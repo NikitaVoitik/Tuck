@@ -225,6 +225,30 @@ final class AppController: NSObject, NSMenuDelegate {
                     }
                 }
                 else if cmd.hasPrefix("detail ") { self.showDetail(StatKind(rawValue: String(cmd.dropFirst(7)))) }
+                else if cmd.hasPrefix("render ") {
+                    // "render <cpu|ram|gpu|temperature> <path>": the detail view drawn off-screen
+                    // with live data (no panel, no screen capture).
+                    let parts = cmd.split(separator: " ", maxSplits: 2).map(String.init)
+                    guard parts.count == 3, let kind = StatKind(rawValue: parts[1]) else { return }
+                    let stats = self.model.systemStats
+                    stats.refreshDetail(for: kind) {
+                        let before = Set(self.model.controls.keys)
+                        let view = StatDetailView(model: self.model, feed: stats.detail, fans: self.model.fanControl, kind: kind)
+                            .padding(16)
+                            .frame(width: NotchModel.detailContent.width + 32, height: NotchModel.detailContent.height + 32)
+                            .background(Color.black)
+                            .environment(\.colorScheme, .dark)
+                        let r = ImageRenderer(content: view)
+                        r.scale = 2
+                        if let img = r.cgImage {
+                            try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: parts[2]))
+                            dlog("render saved \(parts[2])")
+                        }
+                        // Drop the buttons the off-screen view registered: they aren't on screen.
+                        for id in Set(self.model.controls.keys).subtracting(before) { self.model.controls[id] = nil }
+                        if self.model.statDetail == nil { stats.detailKind = nil }
+                    }
+                }
                 else if cmd.hasPrefix("panelshot ") {
                     let path = String(cmd.dropFirst(10))
                     let r = NSScreen.toAX(self.model.openWindowFrame)
@@ -330,6 +354,20 @@ final class AppController: NSObject, NSMenuDelegate {
                         for i in all { dlog("scan:   \(i.displayName) [\(i.id)] frame=\(i.frame) visible=\(i.isVisible)") }
                         dlog("scan: tucked=\(self.tucked(from: all).map(\.displayName))")
                     }
+                }
+                else if cmd == "activities" {
+                    let stats = self.model.systemStats
+                    let now = Date.timeIntervalSinceReferenceDate
+                    dlog("activities: last \(Int(stats.activityLog.span(now: now))) s, background=\(stats.recordsInBackground)")
+                    for s in stats.activityLog.summary(now: now).prefix(15) {
+                        let a = s.activity
+                        let thread = a.thread.map { id in " thread=\(self.model.threads.info[id]?.title ?? id)\(a.threadIsDirect ? "" : " (started from)") url=\(self.model.threads.url(for: id)?.absoluteString ?? "-")" } ?? ""
+                        dlog(String(format: "activities:   avg %5.1f%%  peak %5.0f%%  %@%@ [%@]%@", s.average * 100, s.peak * 100, a.title, a.subject.map { " · \($0)" } ?? "", a.kind.rawValue, thread))
+                    }
+                    self.model.threads.want(stats.activityLog.summary(now: now).prefix(15).compactMap(\.activity.thread))
+                }
+                else if cmd.hasPrefix("openthread ") {
+                    self.model.threads.open(String(cmd.dropFirst(11)))
                 }
                 else if cmd == "state" {
                     dlog("state: stats=\(self.model.systemStats.values.map { "\($0.key.rawValue)=\(String(format: "%.3f", $0.value))" }.sorted()) screenRec=\(LiveMenuBarStream.hasPermission) cover=\(self.cover.isEnabled) open=\(self.model.isOpen) arranging=\(self.model.isArranging) live=\(self.model.isLive) length=\(self.icon.item.length) own=\(String(describing: self.icon.frameAX)) items=\(self.model.items.map { "\($0.displayName)\(self.model.tuckedIDs.contains($0.id) ? "*" : "")" })")
@@ -1748,6 +1786,10 @@ final class AppController: NSObject, NSMenuDelegate {
             hideChevron.state = cover.isEnabled ? .on : .off
             menu.addItem(hideChevron)
         }
+        let background = item("Record Stats in Background", #selector(menuToggleBackgroundStats))
+        background.state = model.systemStats.recordsInBackground ? .on : .off
+        background.toolTip = "While the notch is closed, keep sampling CPU, memory, GPU and temperature every 2.5 s, and what processes are doing every 15 s (about 0.2% of one core), so the graphs and Last 10 min show what you missed."
+        menu.addItem(background)
         let login = item("Launch at Login", #selector(menuToggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
@@ -1770,6 +1812,11 @@ final class AppController: NSObject, NSMenuDelegate {
     }
 
     @objc private func menuOpenNotch() { notch.open() }
+
+    @objc private func menuToggleBackgroundStats() {
+        model.systemStats.recordsInBackground.toggle()
+        dlog("stats: background recording \(model.systemStats.recordsInBackground ? "on" : "off")")
+    }
 
     /// Screen Time only lists apps it has seen in the foreground, and Tuck (a menu bar agent)
     /// never is, so it can't be added to Downtime's Always Allowed. Come to the front for a moment

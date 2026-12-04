@@ -160,7 +160,7 @@ private struct NotchContent: View {
         HStack(spacing: 8) {
             Group {
                 if model.statDetail != nil {
-                    Text("Updated every second while the notch is open").foregroundStyle(.white.opacity(0.35))
+                    Text(model.systemStats.recordsInBackground ? "Updated every second · recorded in the background" : "Updated every second while the notch is open").foregroundStyle(.white.opacity(0.35))
                 } else if let item = model.hoveredItem {
                     if model.isArranging {
                         let inNotch = model.tuckedIDs.contains(item.id)
