@@ -148,7 +148,7 @@ struct StatDetailView: View {
             }
             .padding(.top, 4)
         case .sensors(let d):
-            VStack(alignment: .leading, spacing: 6) {
+            NotchScrollList(model: model, spacing: 6) {
                 if !d.fans.isEmpty {
                     HStack {
                         SectionTitle("Fans")
@@ -615,6 +615,7 @@ private struct NotchSlider: View {
     let tint: Color
     var dimmed = false
     let onChange: (Double, Bool) -> Void
+    @Environment(\.notchClip) private var clip
 
     var body: some View {
         GeometryReader { g in
@@ -629,8 +630,8 @@ private struct NotchSlider: View {
         }
         .frame(height: 13)
         .contentShape(Rectangle())
-        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in
-            model.sliders[id] = NotchModel.Slider(frame: frame, onChange: onChange)
+        .onGeometryChange(for: CGRect.self, of: { [clip] in $0.frame(in: .global).visible(in: clip) }) { frame in
+            model.sliders[id] = frame.isNull ? nil : NotchModel.Slider(frame: frame, onChange: onChange)
         }
         .onDisappear { model.sliders[id] = nil }
     }

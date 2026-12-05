@@ -269,7 +269,7 @@ final class SystemStats: ObservableObject {
 
         func report(by sort: ProcessReport.Sort) -> ProcessReport {
             let rows = processes.rows.values
-            let top = (sort == .cpu ? rows.sorted { $0.cpu > $1.cpu } : rows.sorted { $0.memory > $1.memory }).prefix(6)
+            let top = (sort == .cpu ? rows.sorted { $0.cpu > $1.cpu } : rows.sorted { $0.memory > $1.memory }).prefix(15)
             return ProcessReport(
                 top: top.map { ProcessUsage(pid: $0.pid, name: grouper.displayName($0.pid, $0), cpu: $0.cpu, memory: $0.memory) },
                 activities: sort == .cpu ? lastActivities.sorted { $0.cpu > $1.cpu } : lastActivities.sorted { $0.memory > $1.memory })
