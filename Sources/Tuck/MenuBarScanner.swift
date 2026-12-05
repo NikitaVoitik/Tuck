@@ -184,7 +184,10 @@ enum MenuBarScanner {
     /// Apps' icons as MenuBarAgent hosts them: the AXButton in each slot, owned by the app's pid.
     final class HostedButtons: @unchecked Sendable {
         let byPID: [pid_t: [AXUIElement]]
-        init(_ byPID: [pid_t: [AXUIElement]]) { self.byPID = byPID }
+        /// False when MenuBarAgent didn't answer (busy) or a slot didn't hold its app's button:
+        /// then an app missing from `byPID` may still have icons, and nothing can be said about it.
+        let complete: Bool
+        init(_ byPID: [pid_t: [AXUIElement]], complete: Bool = true) { self.byPID = byPID; self.complete = complete }
     }
 
     /// Since macOS 27.2, apps no longer answer AXExtrasMenuBar (they list the attribute but return
@@ -193,21 +196,37 @@ enum MenuBarScanner {
     /// the whole bar per scan, grouped by pid in slot order.
     static func hostedButtons(agentPID: pid_t?) -> HostedButtons {
         guard let agentPID else { return HostedButtons([:]) }
+        var windows = AX.copy(AX.app(agentPID), kAXWindowsAttribute)
+        if windows.error == .cannotComplete {
+            // Busy (a loaded Mac, a re-layout): once more with more patience, as for apps.
+            windows = AX.copy(AX.app(agentPID, timeout: 1.0), kAXWindowsAttribute)
+        }
+        guard let list = windows.value as? [AXUIElement], !list.isEmpty else {
+            dlog("scan: MenuBarAgent's windows unreadable (\(windows.error.rawValue)); keeping apps' last icons")
+            return HostedButtons([:], complete: false)
+        }
         var out: [pid_t: [AXUIElement]] = [:]
-        for w in barWindows(AX.copy(AX.app(agentPID), kAXWindowsAttribute).value as? [AXUIElement] ?? []) {
-            for slot in AX.children(w) where isSlot(slot) {
-                guard let button = AX.children(slot).first, AX.role(button) == (kAXButtonRole as String) else { continue }
-                let pid = AX.pid(button)
+        var complete = true
+        for w in barWindows(list) {
+            guard let slots = AX.copy(w, kAXChildrenAttribute).value as? [AXUIElement] else { complete = false; continue }
+            for slot in slots where isSlot(slot) {
+                guard let child = AX.children(slot).first else { complete = false; continue }
+                let pid = AX.pid(child)
                 guard pid > 0, pid != agentPID else { continue }
-                out[pid, default: []].append(button)
+                // Not the button (a stale window, a slot being rebuilt): this app's icons are unknown.
+                guard AX.role(child) == (kAXButtonRole as String) else { complete = false; continue }
+                out[pid, default: []].append(child)
             }
         }
-        return HostedButtons(out)
+        if !complete { dlog("scan: MenuBarAgent's slots didn't all hold their apps' buttons; keeping apps' last icons") }
+        return HostedButtons(out, complete: complete)
     }
 
     /// Reads every app's menu bar icons. Safe to call off the main thread.
     /// - Parameter full: re-query processes previously found to have no extras (slow; do it in the background).
-    static func scan(apps: [RunningAppInfo], context: Context, full: Bool = false) -> [MenuBarItem] {
+    /// `complete` is false when some app's icons couldn't be read and its last known ones stand
+    /// in (or, never seen before, it's missing): worth scanning again shortly.
+    static func scan(apps: [RunningAppInfo], context: Context, full: Bool = false) -> (items: [MenuBarItem], complete: Bool) {
         let directory = ExtrasDirectory.shared
         let hosted = hostedButtons(agentPID: context.agentPID)
         // An app whose icon MenuBarAgent is hosting right now is always worth asking, even if an
@@ -216,6 +235,7 @@ enum MenuBarScanner {
         // Query in parallel: most of the cost is IPC latency, not CPU.
         let lock = NSLock()
         var perApp: [[MenuBarItem]] = []
+        var complete = hosted.complete
         DispatchQueue.concurrentPerform(iterations: candidates.count) { i in
             switch scanApp(candidates[i], context: context, hosted: hosted) {
             case .items(let items):
@@ -224,16 +244,20 @@ enum MenuBarScanner {
             case .none:
                 directory.record(candidates[i].pid, hasExtras: false)
             case .busy:
+                lock.withLock { complete = false }
                 if directory.recordFailure(candidates[i].pid) { directory.record(candidates[i].pid, hasExtras: false) }
                 else if let prev = context.previousItems[candidates[i].pid] { lock.withLock { perApp.append(prev) } }
+            case .unknown:
+                // MenuBarAgent didn't say: keep what we knew, and don't write the app off.
+                if let prev = context.previousItems[candidates[i].pid] { lock.withLock { perApp.append(prev) } }
             }
         }
-        return perApp.flatMap { $0 }.sorted { $0.frame.minX < $1.frame.minX }
+        return (perApp.flatMap { $0 }.sorted { $0.frame.minX < $1.frame.minX }, complete)
     }
 
     private enum Placement { case drawn, hidden, disabled }
 
-    private enum AppScan { case items([MenuBarItem]), none, busy }
+    private enum AppScan { case items([MenuBarItem]), none, busy, unknown }
 
     private static func scanApp(_ app: RunningAppInfo, context: Context, hosted: HostedButtons) -> AppScan {
         if app.pid == context.agentPID { return agentItems(app, context: context) }
@@ -253,7 +277,10 @@ enum MenuBarScanner {
         }
         // Only a definite "no such attribute" means the app has no menu bar icons; a timeout
         // doesn't, so don't let it hide the app's icons until the next full scan.
-        return err.error == .cannotComplete ? .busy : .none
+        if err.error == .cannotComplete { return .busy }
+        // Since 27.2 apps answer nothing for their icons and MenuBarAgent's slots are the only
+        // place to find them: if those couldn't all be read, the app may well have icons.
+        return hosted.complete ? .none : .unknown
     }
 
     /// Builds an app's items from its icon elements, in the app's own order (the ordinal in each
@@ -508,8 +535,13 @@ enum MenuBarScanner {
     /// bar window for the same screen, with its own slots and its own « at other positions (seen
     /// 2026-12-03 on 27.2.1: two 1800×39 windows, their « 38 pt apart; Tuck's cover went over the
     /// stale one and left the real « showing, and the fit saw the stale slots as icons showing on
-    /// its left). Accessibility and the window list describe both the same way, so of the windows
-    /// sharing a frame, keep the one whose slot for Tuck is nearest where AppKit has our icon;
+    /// its left). Accessibility and the window list describe both the same way.
+    /// A stale copy can also sit at the very same positions (seen 2026-12-05: three identical
+    /// windows after toggling the overflow; each toggle leaves one behind). Its slots hold each
+    /// app's AXApplication instead of the app's button, so reading it found no app icons at all
+    /// (every hidden icon missing from the notch) and never saw the overflow expand.
+    /// So of the windows sharing a frame, keep the live one, whose slot for Tuck holds our button;
+    /// among those (or if none), the one whose slot for Tuck is nearest where AppKit has our icon;
     /// failing that, the first. Windows with other frames (other screens) are kept as they are.
     static func barWindows(_ windows: [AXUIElement]) -> [AXUIElement] {
         guard windows.count > 1 else { return windows }
@@ -525,14 +557,16 @@ enum MenuBarScanner {
         let own = ownFrameHint
         return order.compactMap { key -> AXUIElement? in
             guard let group = groups[key] else { return nil }
-            guard group.count > 1, let own else { return group.first }
-            var best: (window: AXUIElement, distance: CGFloat)?
+            guard group.count > 1 else { return group.first }
+            var best: (window: AXUIElement, live: Bool, distance: CGFloat)?
             for w in group {
                 for slot in AX.children(w) where isSlot(slot) {
                     guard let child = AX.children(slot).first, AX.pid(child) == me else { continue }
+                    let live = AX.role(child) == (kAXButtonRole as String)
                     let f = AX.frame(slot)
-                    let d = abs(f.minX - own.minX) + abs(f.maxX - own.maxX)
-                    if best == nil || d < best!.distance { best = (w, d) }
+                    let d = own.map { abs(f.minX - $0.minX) + abs(f.maxX - $0.maxX) } ?? 0
+                    if let b = best, b.live && !live || b.live == live && b.distance <= d { continue }
+                    best = (w, live, d)
                 }
             }
             return best?.window ?? group.first
