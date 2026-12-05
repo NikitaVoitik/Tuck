@@ -281,6 +281,7 @@ struct NotchButton<Label: View>: View {
     @ObservedObject var model: NotchModel
     let action: () -> Void
     @ViewBuilder let label: (_ hovered: Bool) -> Label
+    @Environment(\.notchClip) private var clip
 
     var body: some View {
         label(model.hoveredControl == id)
@@ -288,8 +289,8 @@ struct NotchButton<Label: View>: View {
             .scaleEffect(model.pressedControl == id ? 0.92 : 1)
             .animation(.spring(response: 0.2, dampingFraction: 0.7), value: model.pressedControl == id)
             .animation(.easeOut(duration: 0.12), value: model.hoveredControl == id)
-            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in
-                model.controls[id] = NotchModel.Control(frame: frame, action: action)
+            .onGeometryChange(for: CGRect.self, of: { [clip] in $0.frame(in: .global).visible(in: clip) }) { frame in
+                model.controls[id] = frame.isNull ? nil : NotchModel.Control(frame: frame, action: action)
             }
             .onAppear { if let f = model.controls[id]?.frame { model.controls[id] = .init(frame: f, action: action) } }
             .onDisappear { model.controls[id] = nil }

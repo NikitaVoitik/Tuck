@@ -68,6 +68,9 @@ final class NotchModel: ObservableObject {
     /// A draggable slider: `onChange(fraction 0…1, final)`; final is the release.
     struct Slider { var frame: CGRect; var onChange: (Double, Bool) -> Void }
     var sliders: [String: Slider] = [:]
+    /// A list that scrolls (NotchScrollList): `scroll(dy)` with a scroll event's delta in points.
+    struct ScrollArea { var frame: CGRect; var scroll: (CGFloat) -> Void }
+    var scrollAreas: [String: ScrollArea] = [:]
     let fanControl = FanControl()
     @Published var isLive = false
     /// Minimum open width so the panel covers the system overflow it expands under itself.

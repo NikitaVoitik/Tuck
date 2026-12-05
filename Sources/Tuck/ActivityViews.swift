@@ -18,23 +18,29 @@ struct ActivityPanel: View {
     @State private var expanded: String?
 
     private var tab: Tab { Tab(rawValue: tabRaw) ?? .now }
+    /// Rows a list shows at most (it scrolls past what fits).
+    static let maxRows = 20
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             tabs
-            switch tab {
-            case .now: nowList
-            case .recent: recentList
-            case .processes:
-                ProcessList(model: model, title: "", processes: report.top) { value(cpu: $0.cpu, memory: $0.memory) }
+            // Scrolls when the rows don't fit (an activity with its thread link is two lines).
+            NotchScrollList(model: model) {
+                switch tab {
+                case .now: nowList
+                case .recent: recentList
+                case .processes:
+                    ProcessList(model: model, title: "", processes: report.top) { value(cpu: $0.cpu, memory: $0.memory) }
+                }
             }
+            .id(tab) // each tab starts at its top
         }
         .onAppear(perform: lookUpThreads)
         .onChange(of: threadIDs) { lookUpThreads() }
     }
 
     private var threadIDs: [String] {
-        (report.activities.prefix(8).compactMap(\.thread) + recent.prefix(8).compactMap(\.activity.thread)).sorted()
+        (report.activities.prefix(Self.maxRows).compactMap(\.thread) + recent.prefix(Self.maxRows).compactMap(\.activity.thread)).sorted()
     }
     private func lookUpThreads() { threads.want(threadIDs) }
 
@@ -66,14 +72,14 @@ struct ActivityPanel: View {
     // MARK: Lists
 
     private var nowList: some View {
-        let shown = report.activities.filter { sort == .cpu ? $0.cpu >= 0.005 : $0.kind != .kernel }.prefix(expanded == nil ? 6 : 4)
+        let shown = report.activities.filter { sort == .cpu ? $0.cpu >= 0.005 : $0.kind != .kernel }.prefix(Self.maxRows)
         return VStack(alignment: .leading, spacing: 3) {
             if shown.isEmpty { placeholder(report.activities.isEmpty ? "Measuring…" : "Nothing busy") }
             ForEach(Array(shown)) { a in
                 VStack(alignment: .leading, spacing: 2) {
                     activityRow(a, trailing: value(cpu: a.cpu, memory: a.memory), note: nil)
                     if expanded == a.id {
-                        ProcessList(model: model, title: "", processes: Array(a.members.prefix(4))) { value(cpu: $0.cpu, memory: $0.memory) }
+                        ProcessList(model: model, title: "", processes: Array(a.members.prefix(12))) { value(cpu: $0.cpu, memory: $0.memory) }
                             .padding(.leading, 20)
                     }
                 }
@@ -84,7 +90,7 @@ struct ActivityPanel: View {
     private var recentList: some View {
         let now = Date.timeIntervalSinceReferenceDate
         let rows = (sort == .cpu ? recent.filter { $0.average >= 0.005 }
-                    : recent.filter { $0.activity.kind != .kernel }.sorted { $0.peakMemory > $1.peakMemory }).prefix(6)
+                    : recent.filter { $0.activity.kind != .kernel }.sorted { $0.peakMemory > $1.peakMemory }).prefix(Self.maxRows)
         return VStack(alignment: .leading, spacing: 3) {
             if rows.isEmpty { placeholder(span == 0 ? "Recording… (Record in Background is off?)" : "Nothing busy") }
             ForEach(Array(rows)) { s in

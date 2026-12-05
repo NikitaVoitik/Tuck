@@ -374,6 +374,14 @@ final class NotchWindowController {
             }
             return e
         }) { monitors.append(l) }
+        // Scrolling over a list that scrolls (NotchScrollList) moves its rows.
+        if let l = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] e in
+            guard let self, e.window === self.panel else { return e }
+            let at = e.window.map { $0.convertPoint(toScreen: e.locationInWindow) } ?? NSEvent.mouseLocation
+            let dy = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY : e.scrollingDeltaY * 16 // a wheel counts lines
+            let handled = MainActor.assumeIsolated { self.scroll(dy, at: at) }
+            return handled ? nil : e
+        }) { monitors.append(l) }
         // Clicks on tiles and controls (handled here so they work although the panel never becomes key).
         if let l = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp], handler: { [weak self] e in
             guard let self else { return e }
@@ -438,6 +446,17 @@ final class NotchWindowController {
     /// Converts a screen point to the hosting view's top-left coordinate space (SwiftUI `.global`).
     private func windowPoint(_ p: CGPoint) -> CGPoint {
         CGPoint(x: p.x - panel.frame.minX, y: panel.frame.maxY - p.y)
+    }
+
+    private func scroll(_ dy: CGFloat, at p: CGPoint) -> Bool {
+        let wp = windowPoint(p)
+        guard let area = model.scrollAreas.values.first(where: { $0.frame.contains(wp) }) else { return false }
+        area.scroll(dy)
+        // Rows moved under a still pointer: once their new frames are in, re-check what it's over.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            MainActor.assumeIsolated { self?.pointerMoved() }
+        }
+        return true
     }
 
     private func control(at p: CGPoint) -> (String, NotchModel.Control)? {
