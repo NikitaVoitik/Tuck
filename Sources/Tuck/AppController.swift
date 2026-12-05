@@ -805,6 +805,9 @@ final class AppController: NSObject, NSMenuDelegate {
     private var lastFullScan = Date.distantPast
     private var lastLayout: MenuBarScanner.Layout?
     private var lastScan: [MenuBarItem] = []
+    /// A follow-up scan after one that couldn't read every app's icons (seconds until it, doubling).
+    private var retryScan: Task<Void, Never>?
+    private var retryDelay: UInt64 = 1
 
     /// The notch's tile order: fixed, persisted, only changed by tucking/untucking. (macOS stacks
     /// hidden icons on top of each other, so their frames can't give a stable order.)
@@ -866,12 +869,30 @@ final class AppController: NSObject, NSMenuDelegate {
             notch: model.geometry.hasNotch ? NSScreen.toAX(model.geometry.notchRect) : nil,
             previousItems: Dictionary(grouping: lastScan, by: \.pid))
         if full { lastFullScan = Date() }
-        let (items, layout) = await Task.detached(priority: .userInitiated) {
+        let (result, layout) = await Task.detached(priority: .userInitiated) {
             var context = context
             context.layout = MenuBarScanner.currentLayout()
             return (MenuBarScanner.scan(apps: apps, context: context, full: full), context.layout)
         }.value
+        let items = result.items
         lastLayout = layout
+        if result.complete {
+            retryDelay = 1
+        } else if retryScan == nil, retryDelay <= 16 {
+            // MenuBarAgent or an app didn't answer (a busy Mac): the last known icons stand in, but
+            // an icon never seen yet (right after launch) is missing until a scan gets through.
+            // Five tries (1…16 s apart), then wait for the next scan anything else starts: an app
+            // that never answers mustn't turn this into polling.
+            let delay = retryDelay
+            retryDelay *= 2
+            retryScan = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                self.retryScan = nil
+                dlog("scan: retrying after an incomplete scan")
+                await self.refresh()
+            }
+        }
         for i in items { lastVisibility[i.id] = i.isVisible }
         // The Stats app's CPU / RAM / GPU / Sensors icons are replaced by Tuck's own tiles.
         let kept = items.filter { !$0.isReplacedByBuiltIn }
